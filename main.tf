@@ -1,28 +1,41 @@
+moved {
+  from = azurerm_storage_account.func
+  to   = azurerm_storage_account.blob
+}
+
 resource "azurerm_resource_group" "rg" {
-  name     = "azlab-05-terraform"
-  location = "australiasoutheast"
+  name     = "${var.prefix}-terraform"
+  location = var.location
 }
 resource "azurerm_virtual_network" "vnet" {
-    name     = "azlab-05-vnet"
-    location = azurerm_resource_group.rg.location
+    name     = "${var.prefix}-vnet"
+    location = var.location
     resource_group_name = azurerm_resource_group.rg.name
     address_space = ["10.0.0.0/16"]
 }
 resource "azurerm_subnet" "func" {
-    name = "azlab-05-snet-func"
+    name = "${var.prefix}-snet-func"
     resource_group_name = azurerm_resource_group.rg.name
     virtual_network_name = azurerm_virtual_network.vnet.name
     address_prefixes = ["10.0.0.0/24"]
+      delegation {
+    name = "flex"
+
+    service_delegation {
+      name    = "Microsoft.App/environments"
+      actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+    }
+  }
 } 
 resource "azurerm_subnet" "pe" {
-    name = "azlab-05-snet-pe"
+    name = "${var.prefix}-snet-pe"
     resource_group_name = azurerm_resource_group.rg.name
     virtual_network_name = azurerm_virtual_network.vnet.name
     address_prefixes = ["10.0.1.0/27"]
 } 
 resource "azurerm_storage_account" "sa" {
-    name = "azlab05storage"
-    location = azurerm_resource_group.rg.location
+    name = "azlab06storage"
+    location = var.location
     resource_group_name = azurerm_resource_group.rg.name
     account_tier = "Standard"
     account_replication_type = "LRS"
@@ -36,7 +49,7 @@ resource "azurerm_private_dns_zone" "dns" {
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "plink" {
-    name = "azlab-05-vnet-link"
+    name = "${var.prefix}-vnet-link"
     # The link connects a DNS zone to a VNet, so it 
     # needs to know exactly which zone and which VNet. 
     #IDs are how Terraform names them precisely
@@ -45,12 +58,12 @@ resource "azurerm_private_dns_zone_virtual_network_link" "plink" {
 }
 
 resource "azurerm_private_endpoint" "blob" {
-    name = "azlab-05-pe-blob"
-    location = azurerm_resource_group.rg.location
+    name = "${var.prefix}-pe-blob"
+    location = var.location
     resource_group_name = azurerm_resource_group.rg.name
     subnet_id = azurerm_subnet.pe.id 
     private_service_connection { 
-        name = "azlab-05-blob-conn" 
+        name = "${var.prefix}-blob-conn" 
         is_manual_connection = false
         private_connection_resource_id =  azurerm_storage_account.sa.id 
         subresource_names = ["blob"]
@@ -60,3 +73,84 @@ resource "azurerm_private_endpoint" "blob" {
         private_dns_zone_ids = [azurerm_private_dns_zone.dns.id]
     }    
 }
+
+resource "azurerm_user_assigned_identity" "func" {
+    name = "${var.prefix}-func-uami"
+    location = var.location
+    resource_group_name = azurerm_resource_group.rg.name
+}
+
+resource "azurerm_role_assignment" "delegator" {
+    role_definition_name = "Storage Blob Delegator"
+    scope = azurerm_storage_account.sa.id
+    principal_id = azurerm_user_assigned_identity.func.principal_id
+}
+
+resource "azurerm_role_assignment" "reader" {
+    role_definition_name = "Storage Blob Data Reader"
+    scope = azurerm_storage_account.sa.id
+    principal_id = azurerm_user_assigned_identity.func.principal_id
+}
+
+resource "azurerm_service_plan" "plan" {
+    name = "${var.prefix}-plan"
+    location = var.location
+    resource_group_name = azurerm_resource_group.rg.name
+    os_type = "Linux"
+    sku_name = "FC1"
+}
+
+resource "azurerm_storage_account" "blob" {
+    name = "azlab06funcstorage"
+    location = var.location
+    resource_group_name = azurerm_resource_group.rg.name
+    account_tier = "Standard"
+    account_replication_type = "LRS"
+    public_network_access = "Enabled"
+    shared_access_key_enabled = false
+}
+
+resource "azurerm_storage_container" "func" {
+    name = "deploy"
+    storage_account_id = azurerm_storage_account.blob.id
+}
+
+resource "azurerm_role_assignment" "deploy" {
+    principal_id = azurerm_user_assigned_identity.func.principal_id
+    scope = azurerm_storage_account.blob.id
+    role_definition_name = "Storage Blob Data Owner"
+}
+
+resource "azurerm_function_app_flex_consumption" "func" {
+  name                              = "${var.prefix}-func"
+  location                          = var.location
+  resource_group_name               = azurerm_resource_group.rg.name
+  service_plan_id                   = azurerm_service_plan.plan.id
+  storage_container_type            = "blobContainer"
+  storage_container_endpoint        = "${azurerm_storage_account.blob.primary_blob_endpoint}${azurerm_storage_container.func.name}"
+  storage_authentication_type       = "UserAssignedIdentity"
+  storage_user_assigned_identity_id = azurerm_user_assigned_identity.func.id
+  runtime_name                      = "python"
+  runtime_version                   = "3.14"
+  virtual_network_subnet_id         = azurerm_subnet.func.id
+  
+  site_config {}
+  app_settings = {
+    FILES_ACCOUNT_URL = azurerm_storage_account.sa.primary_blob_endpoint
+    FILES_CONTAINER = "files"
+    AZURE_CLIENT_ID = azurerm_user_assigned_identity.func.client_id
+  }
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.func.id]
+  }
+}
+
+
+
+/* resource azurerm_storage_container "sa" {
+    name = "files"
+    storage_account_id = azurerm_storage_account.sa.id
+}
+*/
