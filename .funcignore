@@ -1,0 +1,9 @@
+.git*
+.terraform*
+*.tf
+*.tfstate*
+images
+README.md
+LICENSE
+.terraform/
+.python_packages/

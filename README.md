@@ -153,7 +153,8 @@ resource "azurerm_storage_account" "blob" {
   resource_group_name       = azurerm_resource_group.rg.name
   account_tier              = "Standard"
   account_replication_type  = "LRS"
-  shared_access_key_enabled = false
+  public_network_access     = "Enabled"
+  shared_access_key_enabled = true
 }
 
 resource "azurerm_storage_container" "func" {
@@ -162,7 +163,9 @@ resource "azurerm_storage_container" "func" {
 }
 ```
 
-With shared keys off, the function has to use its identity for this account too. It reads its code package from `deploy` every time it starts, and keeps its own runtime data (keys, timers) here, so it needs a third role:
+This account keeps **shared keys on**, unlike the data storage. The Functions host uses it for its code package and its own runtime data (function keys, timers), and the AzureRM provider currently forces a key-based connection for that: see [the host storage bug](#the-host-storage-bug) below. The data storage, which is what this lab protects, stays key-less and private.
+
+The identity also gets a data role here, ready for when the provider lets the host use it:
 
 ```hcl
 resource "azurerm_role_assignment" "deploy" {
@@ -186,16 +189,18 @@ resource "azurerm_function_app_flex_consumption" "func" {
   service_plan_id                   = azurerm_service_plan.plan.id
   storage_container_type            = "blobContainer"
   storage_container_endpoint        = "${azurerm_storage_account.blob.primary_blob_endpoint}${azurerm_storage_container.func.name}"
-  storage_authentication_type       = "UserAssignedIdentity"
-  storage_user_assigned_identity_id = azurerm_user_assigned_identity.func.id
+  storage_authentication_type       = "StorageAccountConnectionString"
+  storage_access_key                = azurerm_storage_account.blob.primary_access_key
   runtime_name                      = "python"
   runtime_version                   = "3.14"
   virtual_network_subnet_id         = azurerm_subnet.func.id
 
-  site_config {}
+  site_config {
+    application_insights_connection_string = azurerm_application_insights.ai.connection_string
+  }
 
   app_settings = {
-    FILES_ACCOUNT_URL = azurerm_storage_account.sa.primary_blob_endpoint
+    FILES_ACCOUNT_URL = trimsuffix(azurerm_storage_account.sa.primary_blob_endpoint, "/")
     FILES_CONTAINER   = "files"
     AZURE_CLIENT_ID   = azurerm_user_assigned_identity.func.client_id
   }
@@ -208,13 +213,56 @@ resource "azurerm_function_app_flex_consumption" "func" {
 ```
 
 - **`storage_container_endpoint`** is the container's URL: the account's blob endpoint (which already ends in `/`) with the container name added. Two lookups joined inside one string.
-- **`storage_authentication_type`** and **`storage_user_assigned_identity_id`** go together: the first says "use a user-assigned identity", the second says which one.
+- **`storage_authentication_type`** says how the host signs in to its storage. It could be `"UserAssignedIdentity"` (with `storage_user_assigned_identity_id` saying which one), but see the bug below.
+- **`trimsuffix(..., "/")`** is a built-in Terraform **function**. `primary_blob_endpoint` ends in `/`, and the code adds another before the container name. A double slash makes storage read an empty container name and reject the link with `InvalidUri`.
 - **`runtime_version`** is quoted. Unquoted, it's a number, and `3.10` would quietly become `3.1`.
 - **`site_config {}`** is required even when empty, like `features {}` in the provider.
 - **`identity`** is a nested block. `identity_ids` is a **list**, in square brackets, because an app can have more than one identity.
 - **Inside `${ }`** everything is an expression: `"${azlab-06}-func"` is read as *azlab minus 06* and fails. Use `"${var.prefix}-func"`.
 - **`virtual_network_subnet_id`** is the portal's outbound VNet integration: the function's traffic to storage leaves through the func subnet, where the private DNS zone sends it to the private endpoint.
 - **`app_settings`** is a **map**: an argument with `=` and curly brackets, next to `site_config`, not inside it. Values Terraform creates are looked up, not typed: a pasted client ID goes stale the next time the identity is rebuilt. Only type what you choose yourself, like `"files"`.
+
+### The host storage bug
+
+The cleanest design is key-less everywhere: `storage_authentication_type = "UserAssignedIdentity"` and `shared_access_key_enabled = false` on the deploy storage. It doesn't work today. The provider always adds an `AzureWebJobsStorage` app setting holding a **key-based connection string**, with an **empty key** when the app is set to use an identity. The host tries the empty key, storage refuses it, and the host never starts ([provider issue #29149](https://github.com/hashicorp/terraform-provider-azurerm/issues/29149)).
+
+Symptoms, in the order you meet them:
+
+1. `func publish` ends with *Deployment was successful but the app appears to be unhealthy*.
+2. Fetching function keys (portal or CLI) fails with `BadRequest` / *InternalServerError from host runtime*: keys are stored in host storage.
+3. The app's address times out, and Application Insights shows **no telemetry at all**: the host dies before logging starts.
+
+You can check the setting without revealing the key:
+
+```powershell
+az functionapp config appsettings list -n azlab-06-func -g azlab-06-terraform --query "[?name=='AzureWebJobsStorage'].value" -o tsv | % { ($_ -split ';' | % { ($_ -split '=')[0] }) -join ', ' }
+```
+
+The fix used here: keys **on** for the deploy storage and `StorageAccountConnectionString` auth, so Terraform injects the real key. A fully key-less version is possible with the `azapi` provider, which is a topic for later.
+
+### Application Insights
+
+Without logging, a host that won't start is a black box. The portal creates Application Insights for you; Terraform doesn't. App Insights stores its data in a **Log Analytics workspace**, so there are two resources:
+
+```hcl
+resource "azurerm_log_analytics_workspace" "log" {
+  name                = "${var.prefix}-log"
+  location            = var.location
+  resource_group_name = azurerm_resource_group.rg.name
+  sku                 = "PerGB2018"
+  retention_in_days   = 30
+}
+
+resource "azurerm_application_insights" "ai" {
+  name                = "${var.prefix}-ai"
+  location            = var.location
+  resource_group_name = azurerm_resource_group.rg.name
+  application_type    = "web"
+  workspace_id        = azurerm_log_analytics_workspace.log.id
+}
+```
+
+The Function App connects to it through `application_insights_connection_string` in `site_config` (shown in the block above).
 
 ### Delegating the subnet
 
@@ -284,7 +332,111 @@ Run `terraform output` any time to print them again without applying.
 
 ## 7. Deploy the code and test it
 
-<!-- TODO -->
+### Copy the code
+
+Copy `function_app.py`, `host.json` and `requirements.txt` from the portal lab. The function reads `FILES_ACCOUNT_URL` and `FILES_CONTAINER` from the app settings Terraform set, and `DefaultAzureCredential` picks the identity using `AZURE_CLIENT_ID`.
+
+The portal lab's GitHub workflow logs in with secrets the portal's Deployment Center created for *that* app, so it won't work here. Setting up pipeline sign-in properly (OIDC) is the next lab. For now, deploy from your machine with **Azure Functions Core Tools** (`func --version` to check it's installed).
+
+### Keep Terraform out of the package
+
+<details>
+<summary><strong>Stop and predict:</strong> <code>func publish</code> zips up the folder it runs in. What's in this folder that shouldn't end up inside the Function App?</summary>
+
+Your Terraform files, and above all **`terraform.tfstate`**, which holds every resource's details in plain text, including secrets. Also the `.terraform/` folder: hundreds of MB of provider download.
+
+</details>
+
+Create `.funcignore` (same idea as `.gitignore`, but for the deployment package):
+
+```
+.git*
+.terraform/
+.python_packages/
+*.tf
+*.tfstate*
+images
+README.md
+LICENSE
+```
+
+Write folder names with a trailing `/`. Without `.terraform/` the upload here was **53 MB**; with it, **8 KB**.
+
+### Publish
+
+Check you're signed in to the right subscription (`az account show`), then:
+
+```
+func azure functionapp publish azlab-06-func --python
+```
+
+`--python` is needed because Core Tools normally reads the language from `local.settings.json`, which is gitignored. Open the app's address (the `function_hostname` output) in a browser to check the host is up:
+
+![Your Functions 4.0 app is up and running](images/07-host-running.png)
+
+### Put a test file in private storage
+
+Getting a file into the `files` container from your laptop hits **two** obstacles:
+
+1. **Network:** public access is disabled, so the blob endpoint refuses your laptop.
+2. **Permission:** shared keys are off, so the upload must use your Entra sign-in, and your account has no **data** role. Subscription Owner is control plane.
+
+<details>
+<summary><strong>Stop and predict:</strong> can Terraform create the <code>files</code> container itself, with public access disabled?</summary>
+
+Yes. `azurerm_storage_container` takes `storage_account_id`, so Terraform creates it through **Azure Resource Manager** (`management.azure.com`, the control plane). The storage firewall only guards the **data plane**: the blob endpoint that reads and writes files.
+
+</details>
+
+```hcl
+resource "azurerm_storage_container" "sa" {
+  name               = "files"
+  storage_account_id = azurerm_storage_account.sa.id
+}
+```
+
+For permission, Terraform can look up **who is running it** with a **data source**. A data source reads something that already exists instead of creating it, and is referenced with `data.`:
+
+```hcl
+data "azurerm_client_config" "me" {}
+
+resource "azurerm_role_assignment" "me" {
+  role_definition_name = "Storage Blob Data Contributor"
+  scope                = azurerm_storage_account.sa.id
+  principal_id         = data.azurerm_client_config.me.object_id
+}
+```
+
+For the network, set `public_network_access = "Enabled"` on the `sa` account **temporarily** and apply. Then upload with your sign-in (wait a few minutes if the new role isn't active yet):
+
+```powershell
+"hello from azlab-06" | Out-File test.txt
+az storage blob upload --account-name azlab06storage --container-name files --name test.txt --file test.txt --auth-mode login
+```
+
+Set `public_network_access` back to `"Disabled"` and apply.
+
+### Test over the private endpoint
+
+Get the function key. Don't paste it anywhere shared, and renew it if you do:
+
+```
+az functionapp function keys list -n azlab-06-func -g azlab-06-terraform --function-name get_download_link
+```
+
+```powershell
+curl.exe "https://azlab-06-func.azurewebsites.net/api/get-download-link?file=test.txt&code=<key>"
+```
+
+<details>
+<summary><strong>Stop and predict:</strong> with public access disabled, (1) does the function still return a link? (2) Does the link download the file on your laptop?</summary>
+
+1. **Yes.** To sign the link, the function asks storage for a user delegation key. The request leaves through the func subnet, private DNS resolves the storage name to the private endpoint, and the identity's Delegator role lets it through.
+2. **No.** The link points at the public blob endpoint and your laptop is on the internet, so you get `AuthorizationFailure`: the network block. A bad signature would say `AuthenticationFailed` instead. The link is valid, but only from inside the network.
+
+</details>
+
+Both came true: the function returned a link, and opening it from the laptop gave `AuthorizationFailure`. The whole of the portal lab, rebuilt in code.
 
 ---
 
@@ -295,6 +447,12 @@ Run `terraform output` any time to print them again without applying.
 | `Reference to undeclared resource` | Missing nickname, e.g. `azurerm_storage_account.id` | Use `type.nickname.attribute` |
 | `Unsupported block type` | Block name misspelled (e.g. `indentity`) | Check the spelling |
 | Plan uses old names after editing | File not saved | Save, then plan again |
+| `func publish`: *app appears to be unhealthy*; keys `BadRequest`; address times out | Host can't sign in to its storage | See [the host storage bug](#the-host-storage-bug) |
+| `Key based authentication is not permitted on this storage account` | Shared keys off on the deploy storage | `shared_access_key_enabled = true` on the deploy account (check it's the right block) |
+| Upload is tens of MB | `.terraform/` packed into the zip | Add `.terraform/` to `.funcignore` |
+| `Can't determine project language from files` | No `local.settings.json` | Add `--python` |
+| SAS link gives `InvalidUri` | Double slash after `windows.net` | `trimsuffix(..., "/")` on the account URL |
+| App Insights shows nothing at all | Host dies before logging starts | Check host storage first |
 | Plan wants to replace a resource you only renamed | Nickname changed | Add a `moved` block |
 | `Blocks of type "delegation" are not expected here` | Delegation block put in the Function App | Move it into the func subnet |
 | Setting holds text like `azurerm_storage_account.sa...` | Reference wrapped in quotes | Remove the quotes |
@@ -302,11 +460,92 @@ Run `terraform output` any time to print them again without applying.
 
 ## Check yourself
 
-<!-- TODO -->
+**1.** A Terraform config creates a user-assigned managed identity and grants it Storage Blob Data Reader on a storage account. Which attribute of `azurerm_user_assigned_identity` should `principal_id` in the role assignment use?
+
+- A. `id`
+- B. `client_id`
+- C. `principal_id`
+- D. `tenant_id`
+
+<details><summary>Answer</summary>
+
+**C.** Entra grants roles to the identity's **object ID**, which Terraform calls `principal_id`. `id` is the Azure resource ID (used to attach the identity to an app), and `client_id` is what code passes to pick the identity (`AZURE_CLIENT_ID`).
+
+</details>
+
+**2.** You rename a resource's local name from `azurerm_storage_account.func` to `azurerm_storage_account.blob`. `terraform plan` now shows the account being destroyed and recreated. What's the least disruptive fix?
+
+- A. Run `terraform apply -refresh-only`
+- B. Add a `moved` block from the old address to the new one
+- C. Delete the resource from state with `terraform state rm`
+- D. Change the storage account's `name` argument back
+
+<details><summary>Answer</summary>
+
+**B.** State knows the account by its old address. A `moved` block tells Terraform it's the same object under a new address, so the plan shows a move, not a replace. `state rm` would make Terraform forget the account and try to create a duplicate.
+
+</details>
+
+**3.** A storage account has `public_network_access` disabled. From a laptop on the internet, which of these still succeeds?
+
+- A. Uploading a blob with `az storage blob upload --auth-mode login`
+- B. Creating a container with `azurerm_storage_container` using `storage_account_id`
+- C. Downloading a blob with a valid SAS URL
+- D. Listing blobs in the Azure portal's Storage browser
+
+<details><summary>Answer</summary>
+
+**B.** Creating a container this way goes through Azure Resource Manager, the **control plane**. The storage firewall only guards the **data plane** (the blob endpoint), which A, C and D all use.
+
+</details>
+
+**4.** A Flex Consumption function app in a VNet-integrated subnet returns a SAS link for a blob in a storage account with public access disabled. A user opens the link from home and gets `AuthorizationFailure`. What does this tell you?
+
+- A. The SAS signature is invalid
+- B. The user delegation key has expired
+- C. The storage firewall blocked the request's network source
+- D. The function's identity lacks Storage Blob Delegator
+
+<details><summary>Answer</summary>
+
+**C.** `AuthorizationFailure` is the network block: the request came from outside the allowed networks. A bad or expired signature gives `AuthenticationFailed`. D is impossible here, because without the Delegator role the function couldn't have signed the link at all.
+
+</details>
+
+**5.** You deploy a Python function with Core Tools from your Terraform project folder. Which file stops `terraform.tfstate` being uploaded inside the deployment package?
+
+- A. `.gitignore`
+- B. `.funcignore`
+- C. `host.json`
+- D. `.terraformignore`
+
+<details><summary>Answer</summary>
+
+**B.** Core Tools reads `.funcignore` to decide what goes in the package. `.gitignore` only affects Git, so state that never reaches GitHub could still end up inside your Function App.
+
+</details>
 
 ## 9. Clean-up
 
-<!-- TODO -->
+Everything in this lab is in Terraform state, so one command removes it all:
+
+```
+terraform destroy
+```
+
+Check the plan lists every resource, then type `yes`. Private endpoints and the Function App take a few minutes.
+
+Then tidy up locally:
+
+- Delete `test.txt` if it's still in the folder.
+- If a function key was ever pasted anywhere, it's gone with the app, so there's nothing left to renew.
+- Keep `terraform.tfstate` and `.terraform/` out of Git. The `.gitignore` already does this; check `git status` before you commit.
+
+To rebuild, `terraform apply` brings everything back. You'll need to publish the code again and re-upload the test file.
+
+---
+
+**Next:** move state into an Azure storage account and deploy from a GitHub Actions pipeline signed in with OIDC, with no secrets stored in GitHub.
 
 ---
 

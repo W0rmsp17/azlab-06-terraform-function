@@ -3,6 +3,14 @@ moved {
   to   = azurerm_storage_account.blob
 }
 
+data "azurerm_client_config" "me" {}
+
+resource "azurerm_role_assignment" "me" {
+    role_definition_name = "Storage Blob Data Contributor"
+    scope = azurerm_storage_account.sa.id
+    principal_id = data.azurerm_client_config.me.object_id
+}
+
 resource "azurerm_resource_group" "rg" {
   name     = "${var.prefix}-terraform"
   location = var.location
@@ -107,7 +115,7 @@ resource "azurerm_storage_account" "blob" {
     account_tier = "Standard"
     account_replication_type = "LRS"
     public_network_access = "Enabled"
-    shared_access_key_enabled = false
+    shared_access_key_enabled = true
 }
 
 resource "azurerm_storage_container" "func" {
@@ -128,15 +136,18 @@ resource "azurerm_function_app_flex_consumption" "func" {
   service_plan_id                   = azurerm_service_plan.plan.id
   storage_container_type            = "blobContainer"
   storage_container_endpoint        = "${azurerm_storage_account.blob.primary_blob_endpoint}${azurerm_storage_container.func.name}"
-  storage_authentication_type       = "UserAssignedIdentity"
-  storage_user_assigned_identity_id = azurerm_user_assigned_identity.func.id
+  storage_authentication_type       = "StorageAccountConnectionString"
+  #storage_user_assigned_identity_id = azurerm_user_assigned_identity.func.id
+  storage_access_key                = azurerm_storage_account.blob.primary_access_key
   runtime_name                      = "python"
   runtime_version                   = "3.14"
   virtual_network_subnet_id         = azurerm_subnet.func.id
   
-  site_config {}
+  site_config {
+  application_insights_connection_string = azurerm_application_insights.ai.connection_string
+}
   app_settings = {
-    FILES_ACCOUNT_URL = azurerm_storage_account.sa.primary_blob_endpoint
+    FILES_ACCOUNT_URL = trimsuffix(azurerm_storage_account.sa.primary_blob_endpoint, "/")
     FILES_CONTAINER = "files"
     AZURE_CLIENT_ID = azurerm_user_assigned_identity.func.client_id
   }
@@ -147,10 +158,23 @@ resource "azurerm_function_app_flex_consumption" "func" {
   }
 }
 
-
-
-/* resource azurerm_storage_container "sa" {
+ resource azurerm_storage_container "sa" {
     name = "files"
     storage_account_id = azurerm_storage_account.sa.id
 }
-*/
+
+resource azurerm_log_analytics_workspace "log" {
+    name = "${var.prefix}-log"
+    location = var.location
+    resource_group_name = azurerm_resource_group.rg.name
+    sku = "PerGB2018"
+    retention_in_days = 30
+}
+
+resource azurerm_application_insights "ai" {
+    name                = "${var.prefix}-ai"
+    location            = var.location
+    resource_group_name = azurerm_resource_group.rg.name
+    application_type = "web"
+    workspace_id = azurerm_log_analytics_workspace.log.id
+}
